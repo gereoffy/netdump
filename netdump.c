@@ -785,6 +785,14 @@ static int fmt_tls(char *out, size_t n, char *proto, size_t pn,
                    const u_char *d, size_t len)
 {
     tls_label(proto, pn, 0);
+    /* a TLS 1.3 client in compatibility mode puts a dummy ChangeCipherSpec
+     * (14 03 03 00 01 01) before its second ClientHello (after a
+     * HelloRetryRequest): skip it */
+    if (len > 6 && d[0] == 0x14 && d[1] == 3 && rd16(d + 3) == 1 &&
+        d[5] == 1) {
+        d += 6;
+        len -= 6;
+    }
     if (len < 6 || d[1] != 3 || d[2] > 4)
         return 0;
     size_t rl = rd16(d + 3);

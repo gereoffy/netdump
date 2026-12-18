@@ -264,7 +264,8 @@ The proto column shows the TLS version where the packet tells it: for a
 ServerHello the version the server chose (the one the connection really
 uses), for a ClientHello the highest one the client offers. `TLS10`,
 `TLS11`, `TLS12`, `TLS13` (and `SSL3`); plain `TLS` if it's not in the
-captured part (e.g. alerts). TLS 1.3 hides its version in the
+captured part (e.g. alerts, or a ClientHello whose version list is in
+the second segment). TLS 1.3 hides its version in the
 `supported_versions` extension (the old version fields say 1.2), netdump
 reads it from there. Over IPv6 these labels get no `6` suffix (`TLS136`
 would be confusing), the addresses show it anyway.
@@ -277,7 +278,9 @@ would be confusing), the addresses show it anyway.
   A ClientHello without ServerHello means the server (or something in
   between) didn't want to talk.
 - `HelloRetryRequest`: TLS 1.3 server asking the client to send its
-  ClientHello again with a different key share; the client then does.
+  ClientHello again with a different key share; the client then does (its
+  second ClientHello comes after a dummy ChangeCipherSpec record, which
+  netdump skips).
 - `Alert <reason>`: a plaintext alert, sent when the handshake fails
   (`handshake_failure`, `unknown_ca`, `protocol_version`, ...). Alerts after
   the handshake are encrypted and stay `TCP`.
