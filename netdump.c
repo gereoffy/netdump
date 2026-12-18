@@ -9,7 +9,7 @@
  *
  * No name resolution: addresses and ports are always numeric.
  * Supports Linux and macOS, Ethernet interfaces, IPv4/IPv6
- * (+ARP, ICMPv6, DHCP, DNS, mDNS, QUIC, RADIUS, HTTP).
+ * (+ARP, ICMPv6, DHCP, DNS, mDNS, QUIC, RADIUS, HTTP, TLS SNI).
  */
 
 #include <pcap.h>
@@ -619,6 +619,124 @@ static int fmt_http(char *out, size_t n, const u_char *d, size_t len,
     return 0;
 }
 
+/* TLS alert descriptions (RFC 8446 6.2 and older ones still seen) */
+static const struct { uint8_t code; const char *name; } tls_alerts[] = {
+    {0, "close_notify"}, {10, "unexpected_message"}, {20, "bad_record_mac"},
+    {22, "record_overflow"}, {40, "handshake_failure"},
+    {42, "bad_certificate"}, {43, "unsupported_certificate"},
+    {44, "certificate_revoked"}, {45, "certificate_expired"},
+    {46, "certificate_unknown"}, {47, "illegal_parameter"},
+    {48, "unknown_ca"}, {49, "access_denied"}, {50, "decode_error"},
+    {51, "decrypt_error"}, {70, "protocol_version"},
+    {71, "insufficient_security"}, {80, "internal_error"},
+    {86, "inappropriate_fallback"}, {90, "user_canceled"},
+    {109, "missing_extension"}, {110, "unsupported_extension"},
+    {112, "unrecognized_name"}, {116, "certificate_required"},
+    {120, "no_application_protocol"},
+};
+
+/*
+ * SNI from a ClientHello body (after the 4-byte handshake header), using
+ * only the len bytes we have. Returns 1 if found, 0 if the extensions were
+ * complete without SNI, -1 if the data ended before SNI could be seen.
+ */
+static int tls_sni(char *out, size_t n, const u_char *b, size_t len)
+{
+    size_t off = 2 + 32;                        /* version, random */
+
+    if (off + 1 > len)
+        return -1;
+    off += 1 + b[off];                          /* session id */
+    if (off + 2 > len)
+        return -1;
+    off += 2 + rd16(b + off);                   /* cipher suites */
+    if (off + 1 > len)
+        return -1;
+    off += 1 + b[off];                          /* compression methods */
+    if (off == len)
+        return 0;                               /* no extensions at all */
+    if (off + 2 > len)
+        return -1;
+    size_t end = off + 2 + rd16(b + off);
+    off += 2;
+
+    while (off + 4 <= end) {
+        unsigned type = rd16(b + off), elen = rd16(b + off + 2);
+        off += 4;
+        if (type == 0) {
+            /* server_name: list length(2), name type(1), length(2), name */
+            if (off + 5 > len)
+                return -1;
+            size_t nl = rd16(b + off + 3);
+            if (nl == 0 || b[off + 2] != 0)
+                return 0;
+            if (off + 5 + nl > len)
+                return -1;
+            copy_printable(out, n, b + off + 5, nl);
+            return 1;
+        }
+        off += elen;
+        if (off > len)
+            return -1;      /* next extension header is not captured */
+    }
+    return 0;
+}
+
+/*
+ * TLS handshake start, recognized by content on any TCP port: a ClientHello
+ * at the start of the segment shows the SNI (the server name, in clear text
+ * even with TLS 1.3), a ServerHello the answer, a plaintext alert its
+ * reason. Only the first segment is looked at, no reassembly: if the SNI is
+ * in a later segment (large post-quantum key share + randomized extension
+ * order), "ClientHello ..." is shown.
+ */
+static int fmt_tls(char *out, size_t n, const u_char *d, size_t len)
+{
+    if (len < 6 || d[1] != 3 || d[2] > 4)
+        return 0;
+    size_t rl = rd16(d + 3);
+    if (rl == 0 || rl > 16384 + 2048)
+        return 0;
+
+    if (d[0] == 0x15) {                         /* alert */
+        if (rl != 2 || len < 7)
+            return 0;                           /* encrypted alert */
+        const char *name = NULL;
+        for (size_t i = 0; i < NELEM(tls_alerts); i++)
+            if (tls_alerts[i].code == d[6])
+                name = tls_alerts[i].name;
+        if (name)
+            snprintf(out, n, "Alert %s", name);
+        else
+            snprintf(out, n, "Alert %u", d[6]);
+        return 1;
+    }
+    if (d[0] != 0x16 || rl < 4 || len < 9)
+        return 0;
+
+    size_t hl = (size_t)d[6] << 16 | (size_t)d[7] << 8 | d[8];
+    if (d[5] == 2) {
+        snprintf(out, n, "ServerHello");
+        return 1;
+    }
+    if (d[5] != 1 || hl < 38)
+        return 0;
+
+    /* the body as far as the record, the message and the capture go */
+    size_t blen = len - 9;
+    if (blen > rl - 4)
+        blen = rl - 4;
+    if (blen > hl)
+        blen = hl;
+    char sni[256];
+    int r = tls_sni(sni, sizeof sni, d + 9, blen);
+    if (r > 0)
+        snprintf(out, n, "ClientHello %s", sni);
+    else
+        snprintf(out, n, "ClientHello%s", r < 0 ? " ..." : "");
+    return 1;
+}
+
 #define RADIUS_PORT     1812
 #define RADIUS_HDR_LEN  20
 #define RADIUS_ATTR_USER_NAME 1
@@ -812,6 +930,7 @@ static struct group st_dhcp = { "DHCP", 4, 4,
 static struct group st_dns = { "DNS", 2, 2, { {"query", 0}, {"response", 0} } };
 static struct group st_mdns = { "mDNS", 2, 2, { {"query", 0}, {"response", 0} } };
 static struct group st_http = { "HTTP", 2, 2, { {"request", 0}, {"response", 0} } };
+static struct group st_tls = { "TLS", 2, 2, { {"ClientHello", 0}, {"ServerHello", 0} } };
 static struct group st_radius = { "RADIUS", 3, 3,
     { {"Request", 0}, {"Accept", 0}, {"Reject", 0} } };
 static struct group st_quic = { "QUIC", 3, 3,
@@ -930,6 +1049,7 @@ static void print_stats(void)
     print_group(&st_dns, 0);
     print_group(&st_mdns, 0);
     print_group(&st_http, 0);
+    print_group(&st_tls, 0);
     print_group(&st_radius, 0);
     print_group(&st_quic, 0);
     print_group(&st_icmp, 0);
@@ -966,15 +1086,21 @@ static void decode_tcp_udp(struct pkt *pk, uint8_t p, const u_char *l4,
             fmt_tcp_info(pk->info, sizeof pk->info, l4[13], datalen);
             pk->tcp_flags = l4[13];
 
-            /* HTTP request/status line at the start of the payload */
+            /* HTTP request/status line or TLS handshake start at the
+             * start of the payload */
             char tmp[sizeof pk->info];
             if (datalen > 0 && doff >= 20 && caplen > doff) {
                 size_t avail = caplen - doff;
+                const char *name = NULL;
                 if ((long)avail > datalen)
                     avail = datalen;
                 if (fmt_http(tmp, sizeof tmp, l4 + doff, avail,
-                             &pk->http_status)) {
-                    strcpy(pk->proto, "HTTP");
+                             &pk->http_status))
+                    name = "HTTP";
+                else if (fmt_tls(tmp, sizeof tmp, l4 + doff, avail))
+                    name = "TLS";
+                if (name) {
+                    strcpy(pk->proto, name);
                     strcpy(pk->info, tmp);
                     if (l4[13] & TCP_FIN)
                         append(pk->info, sizeof pk->info, " FIN");
@@ -1261,6 +1387,11 @@ static void count_stats(const struct pkt *pk, const char *label,
             char cls[] = { (char)('0' + pk->http_status / 100 % 10), 'x', 'x', '\0' };
             count(&st_http, cls);
         }
+    }
+    if (!strcmp(pk->proto, "TLS")) {
+        count(&st_tls, pk->info);           /* ClientHello, ServerHello, Alert */
+        if (!strncmp(pk->info, "ClientHello ...", 15))
+            count(&st_tls, "SNI-cut");      /* SNI not in the first segment */
     }
     if (!strcmp(pk->proto, "RADIUS"))
         count(&st_radius, pk->info);

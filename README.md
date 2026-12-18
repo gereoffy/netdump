@@ -125,6 +125,7 @@ Values of the `proto` column:
 | `RADIUS`           | RADIUS authentication (UDP port 1812), see below |
 | `QUIC`             | QUIC / HTTP/3 (UDP port 443), see below |
 | `HTTP`             | plaintext HTTP/1.x request or response (TCP, any port), see below |
+| `TLS`              | TLS ClientHello (with SNI), ServerHello or alert (TCP, any port), see below |
 | `TCP6`, `UDP6`, `ICMP6`, `DNS6`, ... | the same over IPv6, see below |
 | `IPv6`             | IPv6 with another next header (shown as `next=N`) |
 | `0x....`           | other ethertype, in hex |
@@ -249,9 +250,40 @@ keeps no connection state. HTTPS (TLS) and HTTP/2 can't be decoded this way,
 HTTP/3 shows up as QUIC. In the summary, HTTP has `request` and `response`
 counters plus `4xx`/`5xx` error classes; HTTP bytes count as TCP.
 
+TLS (HTTPS, IMAPS, LDAPS, ...) is also recognized by content, on any TCP
+port. The start of the handshake is still in clear text, so netdump shows:
+
+```
+... TLS    50000   443 ClientHello www.example.com
+... TLS      443 50000 ServerHello
+... TLS      443 50002 Alert handshake_failure
+```
+
+- `ClientHello <name>`: the client starts TLS; the name is the SNI (server
+  name indication), i.e. the domain it wants to reach. A bare `ClientHello`
+  means the client sent no SNI (e.g. connecting to an IP address).
+  `ClientHello ...` means the SNI wasn't in the captured part (see below).
+- `ServerHello`: the server answered, so the TLS handshake got going.
+  A ClientHello without ServerHello means the server (or something in
+  between) didn't want to talk.
+- `Alert <reason>`: a plaintext alert, sent when the handshake fails
+  (`handshake_failure`, `unknown_ca`, `protocol_version`, ...). Alerts after
+  the handshake are encrypted and stay `TCP`.
+
+Everything else (the encrypted part) stays `TCP` with its `(N)` size.
+
+Only the first segment of the ClientHello is decoded, netdump does no TCP
+reassembly. Today's browsers send a ClientHello larger than one segment (the
+post-quantum key share is over 1 KB), and Chrome shuffles the order of the
+extensions, so sometimes the SNI lands in the second segment: these show as
+`ClientHello ...` and are counted as `SNI-cut` in the summary. With
+Encrypted Client Hello (ECH) the SNI is only the provider's public name
+(e.g. `cloudflare-ech.com`). QUIC (HTTP/3) also carries the SNI, but in an
+encrypted Initial packet, so it isn't shown.
+
 ## IPv6
 
-IPv6 packets are decoded the same way as IPv4 (TCP, UDP, DNS, mDNS, QUIC, HTTP,
+IPv6 packets are decoded the same way as IPv4 (TCP, UDP, DNS, mDNS, QUIC, HTTP, TLS,
 ...), with a `6` appended to the protocol name (`TCP6`, `DNS6`, `ICMP6`).
 IPv6 addresses (up to 39 characters) are shortened to fit the 15-character IP
 columns: short ones are shown as is (`fe80::1`, `2001:db8::53`), longer ones
@@ -291,7 +323,7 @@ Other ICMPv6 types: `echo-req`, `echo-reply`, `net-unr`, `adm-prohib`,
 `mld-query`, `mld-report`, `mld-done`, `mld2-report`; unknown ones as
 `type/code`.
 
-In the summary, TCP, DNS, mDNS, QUIC and HTTP counters include IPv6; ICMPv6 has
+In the summary, TCP, DNS, mDNS, QUIC, HTTP and TLS counters include IPv6; ICMPv6 has
 its own `ICMP6` line (NS and NA always shown).
 
 For ARP, the kind of message is shown in place of the ports, like the ICMP type:
@@ -345,13 +377,14 @@ whether requests get answers:
 ```
 --- 12345 packets, 2026-09-25 10:00:01 - 10:05:01 (300.0 s), 41 pkt/s (kernel: 12345 received, 0 dropped)
 bytes:     IP 9.1 MB (0.2 Mbit/s)  TCP 3.2 MB (35%)  QUIC 5.5 MB (60%)
-protocols: TCP 10000  IPv6 500  UDP 300  DNS 150  ARP 80  STP 60  HTTP 49  ICMP 40  DHCP 8
+protocols: TCP 9800  IPv6 500  UDP 300  TLS 216  DNS 150  ARP 80  STP 60  HTTP 49  ICMP 40  DHCP 8
 TCP:       SYN 120  SYN+ACK 118  FIN 90  RST 5
 ARP:       request 50  reply 25  announce 3
 DHCP:      DISCOVER 2  OFFER 0  REQUEST 0  ACK 0
 DNS:       query 150  response 148  NXDOMAIN 3  SERVFAIL 1
 mDNS:      query 210  response 95
 HTTP:      request 25  response 24  4xx 2
+TLS:       ClientHello 110  ServerHello 105  Alert 1  SNI-cut 9
 RADIUS:    Request 30  Accept 12  Reject 2  Challenge 16
 QUIC:      client-Initial 40  server-Initial 38  Handshake 30
 ICMP:      echo-req 10  echo-reply 10  port-unr 12
@@ -366,7 +399,8 @@ all IP traffic. Sizes are 1000-based (1 MB = 1,000,000 bytes).
 
 A group appears only if it had any traffic. Request/answer counters (SYN and
 SYN+ACK, ARP request and reply, DISCOVER/OFFER/REQUEST/ACK, DNS query and
-response, mDNS query and response, HTTP request and response, RADIUS
+response, mDNS query and response, HTTP request and response, TLS
+ClientHello and ServerHello, RADIUS
 request/accept/reject, QUIC client and server Initial and Handshake, echo
 request and reply) are always shown within a group, because a zero there is
 the telling part; everything else only when non-zero. The
