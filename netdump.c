@@ -9,12 +9,13 @@
  *
  * No name resolution: addresses and ports are always numeric.
  * Supports Linux and macOS, Ethernet interfaces, IPv4/IPv6
- * (+ARP, ICMPv6, DHCP, DNS, mDNS, QUIC, RADIUS).
+ * (+ARP, ICMPv6, DHCP, DNS, mDNS, QUIC, RADIUS, HTTP).
  */
 
 #include <pcap.h>
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -521,6 +523,102 @@ static int fmt_mdns(char *out, size_t n, const u_char *d, size_t len,
     return 1;
 }
 
+#define HTTP_MAX_TARGET 64  /* longer host+path is cut, marked with "..." */
+
+static const char *http_methods[] = {
+    "GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS", "PATCH",
+    "CONNECT", "TRACE",
+};
+
+/* length of the line starting at p (up to CR/LF or the end of the data) */
+static size_t http_line_len(const u_char *p, size_t len)
+{
+    size_t i = 0;
+    while (i < len && p[i] != '\r' && p[i] != '\n')
+        i++;
+    return i;
+}
+
+/* value of header name (e.g. "host") in the captured data, or "" */
+static void http_header(char *out, size_t n, const u_char *d, size_t len,
+                        const char *name)
+{
+    size_t nl = strlen(name);
+
+    out[0] = '\0';
+    for (size_t i = 0; i < len; i++) {
+        if (d[i] != '\n' || i + 1 + nl + 1 > len)
+            continue;
+        const u_char *h = d + i + 1;
+        if (strncasecmp((const char *)h, name, nl) || h[nl] != ':')
+            continue;
+        h += nl + 1;
+        size_t rest = len - (size_t)(h - d);
+        while (rest && (*h == ' ' || *h == '\t')) {
+            h++;
+            rest--;
+        }
+        size_t vl = http_line_len(h, rest);
+        while (vl && (h[vl - 1] == ' ' || h[vl - 1] == '\t'))
+            vl--;
+        copy_printable(out, n, h, vl);
+        return;
+    }
+}
+
+/*
+ * HTTP/1.x, recognized by content on any port: a request line
+ * ("GET /path HTTP/1.1") gives "<method> <host><path>"; a status line
+ * ("HTTP/1.1 404 Not Found") gives "<status> <reason>". *status is 0 for
+ * a request. Returns 0 if the data doesn't start an HTTP message.
+ */
+static int fmt_http(char *out, size_t n, const u_char *d, size_t len,
+                    int *status)
+{
+    size_t ll = http_line_len(d, len);
+    char line[256], host[128], target[HTTP_MAX_TARGET + 8];
+
+    if (ll < 12)
+        return 0;
+    copy_printable(line, sizeof line, d, ll);
+
+    if (!strncmp(line, "HTTP/1.", 7) && line[8] == ' ' &&
+        isdigit((u_char)line[9]) && isdigit((u_char)line[10]) &&
+        isdigit((u_char)line[11]) && (line[12] == ' ' || line[12] == '\0')) {
+        *status = atoi(line + 9);
+        snprintf(out, n, "%.3s%s%.40s", line + 9, line[12] ? " " : "",
+                 line[12] ? line + 13 : "");
+        return 1;
+    }
+
+    for (size_t m = 0; m < NELEM(http_methods); m++) {
+        size_t ml = strlen(http_methods[m]);
+        if (strncmp(line, http_methods[m], ml) || line[ml] != ' ')
+            continue;
+        /* "<method> <target> HTTP/1.x"; without the version only if the
+         * line was cut (by the capture length or our line buffer) */
+        char *t = line + ml + 1;
+        char *v = strstr(t, " HTTP/1.");
+        int cut = ll == len || ll >= sizeof line - 1;
+        if (v)
+            *v = '\0';
+        else if (!cut || t[0] == '\0')
+            return 0;
+
+        /* origin-form "/path": prefix the Host header for readability */
+        host[0] = '\0';
+        if (t[0] == '/')
+            http_header(host, sizeof host, d, len, "host");
+        snprintf(target, sizeof target, "%s%s", host, t);
+        if (strlen(host) + strlen(t) > HTTP_MAX_TARGET)
+            strcpy(target + HTTP_MAX_TARGET - 3, "...");
+        *status = 0;
+        snprintf(out, n, "%s %s", http_methods[m], target);
+        return 1;
+    }
+    return 0;
+}
+
 #define RADIUS_PORT     1812
 #define RADIUS_HDR_LEN  20
 #define RADIUS_ATTR_USER_NAME 1
@@ -713,6 +811,7 @@ static struct group st_dhcp = { "DHCP", 4, 4,
     { {"DISCOVER", 0}, {"OFFER", 0}, {"REQUEST", 0}, {"ACK", 0} } };
 static struct group st_dns = { "DNS", 2, 2, { {"query", 0}, {"response", 0} } };
 static struct group st_mdns = { "mDNS", 2, 2, { {"query", 0}, {"response", 0} } };
+static struct group st_http = { "HTTP", 2, 2, { {"request", 0}, {"response", 0} } };
 static struct group st_radius = { "RADIUS", 3, 3,
     { {"Request", 0}, {"Accept", 0}, {"Reject", 0} } };
 static struct group st_quic = { "QUIC", 3, 3,
@@ -830,6 +929,7 @@ static void print_stats(void)
     print_group(&st_dhcp, 0);
     print_group(&st_dns, 0);
     print_group(&st_mdns, 0);
+    print_group(&st_http, 0);
     print_group(&st_radius, 0);
     print_group(&st_quic, 0);
     print_group(&st_icmp, 0);
@@ -841,7 +941,7 @@ struct pkt {
     char vlan[8], smac[18], dmac[18], sip[16], dip[16], proto[16];
     char sport[8], dport[8], info[320], addr6[96];
     char type[32];      /* ICMP/ARP type, shown in place of the ports */
-    int v6, tcp_flags, dns_resp, mdns_resp;
+    int v6, tcp_flags, dns_resp, mdns_resp, http_status;
     unsigned long iplen;    /* IP packet length from the IP header */
     unsigned dns_rcode;
 };
@@ -861,9 +961,27 @@ static void decode_tcp_udp(struct pkt *pk, uint8_t p, const u_char *l4,
 
     if (p == IPPROTO_NUM_TCP) {
         if (caplen >= 14) {
-            long datalen = l4len - (l4[12] >> 4) * 4;
+            size_t doff = (size_t)(l4[12] >> 4) * 4;
+            long datalen = l4len - (long)doff;
             fmt_tcp_info(pk->info, sizeof pk->info, l4[13], datalen);
             pk->tcp_flags = l4[13];
+
+            /* HTTP request/status line at the start of the payload */
+            char tmp[sizeof pk->info];
+            if (datalen > 0 && doff >= 20 && caplen > doff) {
+                size_t avail = caplen - doff;
+                if ((long)avail > datalen)
+                    avail = datalen;
+                if (fmt_http(tmp, sizeof tmp, l4 + doff, avail,
+                             &pk->http_status)) {
+                    strcpy(pk->proto, "HTTP");
+                    strcpy(pk->info, tmp);
+                    if (l4[13] & TCP_FIN)
+                        append(pk->info, sizeof pk->info, " FIN");
+                    if (l4[13] & TCP_RST)
+                        append(pk->info, sizeof pk->info, " RST");
+                }
+            }
         }
         return;
     }
@@ -1108,7 +1226,7 @@ static void count_stats(const struct pkt *pk, const char *label,
     st_last_ts = ts;
     st_total++;
     st_bytes_ip += pk->iplen;
-    if (!strcmp(pk->proto, "TCP"))
+    if (pk->tcp_flags >= 0)     /* TCP, including HTTP */
         st_bytes_tcp += pk->iplen;
     else if (!strcmp(pk->proto, "QUIC"))
         st_bytes_quic += pk->iplen;
@@ -1134,6 +1252,14 @@ static void count_stats(const struct pkt *pk, const char *label,
                 count(&st_dns, dns_rcode_names[pk->dns_rcode]);
             else
                 count(&st_dns, "RCODE?");
+        }
+    }
+    if (!strcmp(pk->proto, "HTTP")) {
+        count(&st_http, pk->http_status ? "response" : "request");
+        if (pk->http_status >= 400) {
+            char cls[8];
+            snprintf(cls, sizeof cls, "%dxx", pk->http_status / 100);
+            count(&st_http, cls);
         }
     }
     if (!strcmp(pk->proto, "RADIUS"))

@@ -124,6 +124,7 @@ Values of the `proto` column:
 | `mDNS`             | multicast DNS / Bonjour / Avahi (UDP port 5353), see below |
 | `RADIUS`           | RADIUS authentication (UDP port 1812), see below |
 | `QUIC`             | QUIC / HTTP/3 (UDP port 443), see below |
+| `HTTP`             | plaintext HTTP/1.x request or response (TCP, any port), see below |
 | `TCP6`, `UDP6`, `ICMP6`, `DNS6`, ... | the same over IPv6, see below |
 | `IPv6`             | IPv6 with another next header (shown as `next=N`) |
 | `0x....`           | other ethertype, in hex |
@@ -227,9 +228,30 @@ out like SYNs without SYN+ACK. `Handshake` is usually lower: servers often
 send Initial and Handshake in one UDP datagram (only the first is seen), and
 resumed connections (`0-RTT`) need less handshaking.
 
+HTTP is recognized by content, not by port, so it's found on 8080, 3128
+etc. too, and other traffic on port 80 isn't mislabeled. A TCP segment whose
+data starts with a request line (`GET`, `POST`, `PUT`, `HEAD`, `DELETE`,
+`OPTIONS`, `PATCH`, `CONNECT`, `TRACE` + target + `HTTP/1.x`) shows the
+method and the host + path (from the `Host` header; long ones are cut with
+`...`); one starting with a status line (`HTTP/1.x 404 Not Found`) shows the
+status code and reason:
+
+```
+... HTTP   51000    80 GET example.com/index.html
+... HTTP      80 51000 200 OK
+... HTTP   51001  8080 POST intranet.local:8080/api/login
+... HTTP      80 51005 503 Service Unavailable
+... HTTP   51004  3128 CONNECT www.example.com:443
+```
+
+The rest of the connection (SYN, ACKs, further data) stays `TCP`: netdump
+keeps no connection state. HTTPS (TLS) and HTTP/2 can't be decoded this way,
+HTTP/3 shows up as QUIC. In the summary, HTTP has `request` and `response`
+counters plus `4xx`/`5xx` error classes; HTTP bytes count as TCP.
+
 ## IPv6
 
-IPv6 packets are decoded the same way as IPv4 (TCP, UDP, DNS, mDNS, QUIC,
+IPv6 packets are decoded the same way as IPv4 (TCP, UDP, DNS, mDNS, QUIC, HTTP,
 ...), with a `6` appended to the protocol name (`TCP6`, `DNS6`, `ICMP6`).
 IPv6 addresses (up to 39 characters) are shortened to fit the 15-character IP
 columns: short ones are shown as is (`fe80::1`, `2001:db8::53`), longer ones
@@ -269,7 +291,7 @@ Other ICMPv6 types: `echo-req`, `echo-reply`, `net-unr`, `adm-prohib`,
 `mld-query`, `mld-report`, `mld-done`, `mld2-report`; unknown ones as
 `type/code`.
 
-In the summary, TCP, DNS, mDNS and QUIC counters include IPv6; ICMPv6 has
+In the summary, TCP, DNS, mDNS, QUIC and HTTP counters include IPv6; ICMPv6 has
 its own `ICMP6` line (NS and NA always shown).
 
 For ARP, the kind of message is shown in place of the ports, like the ICMP type:
@@ -323,12 +345,13 @@ whether requests get answers:
 ```
 --- 12345 packets, 2026-09-25 10:00:01 - 10:05:01 (300.0 s), 41 pkt/s (kernel: 12345 received, 0 dropped)
 bytes:     IP 9.1 MB (0.2 Mbit/s)  TCP 3.2 MB (35%)  QUIC 5.5 MB (60%)
-protocols: TCP 10000  IPv6 500  UDP 300  DNS 150  ARP 80  STP 60  ICMP 40  DHCP 8
+protocols: TCP 10000  IPv6 500  UDP 300  DNS 150  ARP 80  STP 60  HTTP 49  ICMP 40  DHCP 8
 TCP:       SYN 120  SYN+ACK 118  FIN 90  RST 5
 ARP:       request 50  reply 25  announce 3
 DHCP:      DISCOVER 2  OFFER 0  REQUEST 0  ACK 0
 DNS:       query 150  response 148  NXDOMAIN 3  SERVFAIL 1
 mDNS:      query 210  response 95
+HTTP:      request 25  response 24  4xx 2
 RADIUS:    Request 30  Accept 12  Reject 2  Challenge 16
 QUIC:      client-Initial 40  server-Initial 38  Handshake 30
 ICMP:      echo-req 10  echo-reply 10  port-unr 12
@@ -343,8 +366,10 @@ all IP traffic. Sizes are 1000-based (1 MB = 1,000,000 bytes).
 
 A group appears only if it had any traffic. Request/answer counters (SYN and
 SYN+ACK, ARP request and reply, DISCOVER/OFFER/REQUEST/ACK, DNS query and
-response, mDNS query and response, RADIUS request/accept/reject, QUIC client and server Initial and Handshake, echo request and reply) are always shown within a group, because a
-zero there is the telling part; everything else only when non-zero. The
+response, mDNS query and response, HTTP request and response, RADIUS
+request/accept/reject, QUIC client and server Initial and Handshake, echo
+request and reply) are always shown within a group, because a zero there is
+the telling part; everything else only when non-zero. The
 counts only include packets that passed the BPF filter.
 
 The header line goes to stdout, status messages go to stderr. Output is
