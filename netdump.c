@@ -1257,8 +1257,8 @@ static void count_stats(const struct pkt *pk, const char *label,
     if (!strcmp(pk->proto, "HTTP")) {
         count(&st_http, pk->http_status ? "response" : "request");
         if (pk->http_status >= 400) {
-            char cls[8];
-            snprintf(cls, sizeof cls, "%dxx", pk->http_status / 100);
+            /* the status is 3 digits: "4xx", "5xx" ... */
+            char cls[] = { (char)('0' + pk->http_status / 100 % 10), 'x', 'x', '\0' };
             count(&st_http, cls);
         }
     }
