@@ -125,7 +125,7 @@ Values of the `proto` column:
 | `RADIUS`           | RADIUS authentication (UDP port 1812), see below |
 | `QUIC`             | QUIC / HTTP/3 (UDP port 443), see below |
 | `HTTP`             | plaintext HTTP/1.x request or response (TCP, any port), see below |
-| `TLS`              | TLS ClientHello (with SNI), ServerHello or alert (TCP, any port), see below |
+| `TLS13`, `TLS12`, ... | TLS ClientHello (with SNI), ServerHello or alert (TCP, any port), with the version, see below |
 | `TCP6`, `UDP6`, `ICMP6`, `DNS6`, ... | the same over IPv6, see below |
 | `IPv6`             | IPv6 with another next header (shown as `next=N`) |
 | `0x....`           | other ethertype, in hex |
@@ -254,10 +254,20 @@ TLS (HTTPS, IMAPS, LDAPS, ...) is also recognized by content, on any TCP
 port. The start of the handshake is still in clear text, so netdump shows:
 
 ```
-... TLS    50000   443 ClientHello www.example.com
-... TLS      443 50000 ServerHello
+... TLS13  50000   443 ClientHello www.example.com
+... TLS13    443 50000 ServerHello
+... TLS10  50003   443 ClientHello
 ... TLS      443 50002 Alert handshake_failure
 ```
+
+The proto column shows the TLS version where the packet tells it: for a
+ServerHello the version the server chose (the one the connection really
+uses), for a ClientHello the highest one the client offers. `TLS10`,
+`TLS11`, `TLS12`, `TLS13` (and `SSL3`); plain `TLS` if it's not in the
+captured part (e.g. alerts). TLS 1.3 hides its version in the
+`supported_versions` extension (the old version fields say 1.2), netdump
+reads it from there. Over IPv6 these labels get no `6` suffix (`TLS136`
+would be confusing), the addresses show it anyway.
 
 - `ClientHello <name>`: the client starts TLS; the name is the SNI (server
   name indication), i.e. the domain it wants to reach. A bare `ClientHello`
@@ -266,6 +276,8 @@ port. The start of the handshake is still in clear text, so netdump shows:
 - `ServerHello`: the server answered, so the TLS handshake got going.
   A ClientHello without ServerHello means the server (or something in
   between) didn't want to talk.
+- `HelloRetryRequest`: TLS 1.3 server asking the client to send its
+  ClientHello again with a different key share; the client then does.
 - `Alert <reason>`: a plaintext alert, sent when the handshake fails
   (`handshake_failure`, `unknown_ca`, `protocol_version`, ...). Alerts after
   the handshake are encrypted and stay `TCP`.
@@ -280,6 +292,11 @@ extensions, so sometimes the SNI lands in the second segment: these show as
 Encrypted Client Hello (ECH) the SNI is only the provider's public name
 (e.g. `cloudflare-ech.com`). QUIC (HTTP/3) also carries the SNI, but in an
 encrypted Initial packet, so it isn't shown.
+
+In the summary, the TLS group counts ClientHellos and ServerHellos, the
+negotiated versions (from ServerHellos, e.g. `TLS13 98  TLS12 7`), so old
+TLS 1.0/1.1 connections stand out, plus alerts, HelloRetryRequests and
+SNI-cut.
 
 ## IPv6
 
@@ -377,14 +394,14 @@ whether requests get answers:
 ```
 --- 12345 packets, 2026-09-25 10:00:01 - 10:05:01 (300.0 s), 41 pkt/s (kernel: 12345 received, 0 dropped)
 bytes:     IP 9.1 MB (0.2 Mbit/s)  TCP 3.2 MB (35%)  QUIC 5.5 MB (60%)
-protocols: TCP 9800  IPv6 500  UDP 300  TLS 216  DNS 150  ARP 80  STP 60  HTTP 49  ICMP 40  DHCP 8
+protocols: TCP 9800  IPv6 500  UDP 300  TLS13 200  TLS12 16  DNS 150  ARP 80  STP 60  HTTP 49  ICMP 40  DHCP 8
 TCP:       SYN 120  SYN+ACK 118  FIN 90  RST 5
 ARP:       request 50  reply 25  announce 3
 DHCP:      DISCOVER 2  OFFER 0  REQUEST 0  ACK 0
 DNS:       query 150  response 148  NXDOMAIN 3  SERVFAIL 1
 mDNS:      query 210  response 95
 HTTP:      request 25  response 24  4xx 2
-TLS:       ClientHello 110  ServerHello 105  Alert 1  SNI-cut 9
+TLS:       ClientHello 110  ServerHello 105  TLS13 98  TLS12 7  Alert 1  SNI-cut 9
 RADIUS:    Request 30  Accept 12  Reject 2  Challenge 16
 QUIC:      client-Initial 40  server-Initial 38  Handshake 30
 ICMP:      echo-req 10  echo-reply 10  port-unr 12

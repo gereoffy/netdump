@@ -635,63 +635,156 @@ static const struct { uint8_t code; const char *name; } tls_alerts[] = {
     {120, "no_application_protocol"},
 };
 
-/*
- * SNI from a ClientHello body (after the 4-byte handshake header), using
- * only the len bytes we have. Returns 1 if found, 0 if the extensions were
- * complete without SNI, -1 if the data ended before SNI could be seen.
- */
-static int tls_sni(char *out, size_t n, const u_char *b, size_t len)
+/* proto column label for a version number: TLS12 etc., TLS if unknown */
+static void tls_label(char *out, size_t n, unsigned v)
 {
-    size_t off = 2 + 32;                        /* version, random */
+    if (v == 0x0300)
+        snprintf(out, n, "SSL3");
+    else if (v >= 0x0301 && v <= 0x0304)
+        snprintf(out, n, "TLS1%u", v - 0x0301);
+    else
+        snprintf(out, n, "TLS");
+}
 
-    if (off + 1 > len)
-        return -1;
-    off += 1 + b[off];                          /* session id */
-    if (off + 2 > len)
-        return -1;
-    off += 2 + rd16(b + off);                   /* cipher suites */
-    if (off + 1 > len)
-        return -1;
-    off += 1 + b[off];                          /* compression methods */
-    if (off == len)
-        return 0;                               /* no extensions at all */
-    if (off + 2 > len)
-        return -1;
-    size_t end = off + 2 + rd16(b + off);
-    off += 2;
+/*
+ * Find the extensions of a ClientHello/ServerHello body (after the 4-byte
+ * handshake header), of which we have len bytes. Returns 1 and the block
+ * in *off..*end (end may be past len), 0 if there are no extensions, -1 if
+ * the data ends before them.
+ */
+static int tls_hello_ext(const u_char *b, size_t len, int client,
+                         size_t *off, size_t *end)
+{
+    size_t o = 2 + 32;                          /* version, random */
 
-    while (off + 4 <= end) {
+    if (o + 1 > len)
+        return -1;
+    o += 1 + b[o];                              /* session id */
+    if (client) {
+        if (o + 2 > len)
+            return -1;
+        o += 2 + rd16(b + o);                   /* cipher suites */
+        if (o + 1 > len)
+            return -1;
+        o += 1 + b[o];                          /* compression methods */
+    } else {
+        o += 2 + 1;                             /* cipher, compression */
+    }
+    if (o == len)
+        return 0;
+    if (o + 2 > len)
+        return -1;
+    *end = o + 2 + rd16(b + o);
+    *off = o + 2;
+    return 1;
+}
+
+/*
+ * ClientHello: the SNI into sni[] and the highest version offered into
+ * *maxver (0 if not captured). Returns 1 if the SNI was found, 0 if the
+ * extensions were complete without SNI, -1 if the data ended before SNI
+ * could be seen.
+ */
+static int tls_client_hello(char *sni, size_t n, unsigned *maxver,
+                            const u_char *b, size_t len)
+{
+    size_t off, end;
+    int have_sni = 0, cut = 0, have_ver = 0;
+    int r = tls_hello_ext(b, len, 1, &off, &end);
+
+    *maxver = 0;
+    if (r <= 0) {
+        if (r == 0)
+            *maxver = rd16(b);
+        return r;
+    }
+    while (off < end) {
+        if (off + 4 > len) {
+            cut = 1;
+            break;
+        }
         unsigned type = rd16(b + off), elen = rd16(b + off + 2);
         off += 4;
-        if (type == 0) {
+        if (type == 0 && elen >= 5 && off + 5 <= len && b[off + 2] == 0) {
             /* server_name: list length(2), name type(1), length(2), name */
-            if (off + 5 > len)
-                return -1;
             size_t nl = rd16(b + off + 3);
-            if (nl == 0 || b[off + 2] != 0)
-                return 0;
-            if (off + 5 + nl > len)
-                return -1;
-            copy_printable(out, n, b + off + 5, nl);
-            return 1;
+            if (nl && nl + 5 <= elen && off + 5 + nl <= len) {
+                copy_printable(sni, n, b + off + 5, nl);
+                have_sni = 1;
+            }
+        }
+        if (off + elen > len) {
+            cut = 1;
+            break;
+        }
+        if (type == 43 && elen >= 1) {
+            /* supported_versions: length(1), versions(2 each) */
+            size_t vl = b[off];
+            if (vl > elen - 1)
+                vl = elen - 1;
+            for (size_t i = 0; i + 1 < vl; i += 2) {
+                unsigned v = rd16(b + off + 1 + i);
+                if ((v & 0x0f0f) != 0x0a0a && v > *maxver)
+                    *maxver = v;                /* skip GREASE values */
+            }
+            have_ver = 1;
         }
         off += elen;
-        if (off > len)
-            return -1;      /* next extension header is not captured */
     }
-    return 0;
+    if (!have_ver && !cut)
+        *maxver = rd16(b);                      /* legacy_version */
+    return have_sni ? 1 : cut ? -1 : 0;
+}
+
+/*
+ * ServerHello: the negotiated version (0 if not captured), or -1 for a
+ * HelloRetryRequest (TLS 1.3 "send me another ClientHello", in the form
+ * of a ServerHello with a fixed random).
+ */
+static long tls_server_hello(const u_char *b, size_t len)
+{
+    static const u_char hrr[32] = {
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c,
+        0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb,
+        0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    };
+    size_t off, end;
+
+    if (len < 2)
+        return 0;
+    if (len >= 34 && !memcmp(b + 2, hrr, sizeof hrr))
+        return -1;
+    unsigned legacy = rd16(b);
+    if (legacy < 0x0303)
+        return legacy;          /* TLS 1.3 servers always say 1.2 here */
+    int r = tls_hello_ext(b, len, 0, &off, &end);
+    if (r <= 0)
+        return r == 0 ? (long)legacy : 0;
+    while (off < end && off + 4 <= len) {
+        unsigned type = rd16(b + off), elen = rd16(b + off + 2);
+        off += 4;
+        if (off + elen > len)
+            return 0;
+        if (type == 43 && elen >= 2)
+            return rd16(b + off);               /* supported_versions */
+        off += elen;
+    }
+    return off >= end ? (long)legacy : 0;
 }
 
 /*
  * TLS handshake start, recognized by content on any TCP port: a ClientHello
  * at the start of the segment shows the SNI (the server name, in clear text
  * even with TLS 1.3), a ServerHello the answer, a plaintext alert its
- * reason. Only the first segment is looked at, no reassembly: if the SNI is
- * in a later segment (large post-quantum key share + randomized extension
- * order), "ClientHello ..." is shown.
+ * reason. proto gets the version where it's known: the negotiated one for
+ * a ServerHello, the highest offered one for a ClientHello. Only the first segment is looked at, no reassembly: if
+ * the SNI is in a later segment (large post-quantum key share + randomized
+ * extension order), "ClientHello ..." is shown.
  */
-static int fmt_tls(char *out, size_t n, const u_char *d, size_t len)
+static int fmt_tls(char *out, size_t n, char *proto, size_t pn,
+                   const u_char *d, size_t len)
 {
+    tls_label(proto, pn, 0);
     if (len < 6 || d[1] != 3 || d[2] > 4)
         return 0;
     size_t rl = rd16(d + 3);
@@ -711,29 +804,38 @@ static int fmt_tls(char *out, size_t n, const u_char *d, size_t len)
             snprintf(out, n, "Alert %u", d[6]);
         return 1;
     }
-    if (d[0] != 0x16 || rl < 4 || len < 9)
-        return 0;
-
-    size_t hl = (size_t)d[6] << 16 | (size_t)d[7] << 8 | d[8];
-    if (d[5] == 2) {
-        snprintf(out, n, "ServerHello");
-        return 1;
-    }
-    if (d[5] != 1 || hl < 38)
+    if (d[0] != 0x16 || rl < 4 || len < 9 || (d[5] != 1 && d[5] != 2))
         return 0;
 
     /* the body as far as the record, the message and the capture go */
+    size_t hl = (size_t)d[6] << 16 | (size_t)d[7] << 8 | d[8];
     size_t blen = len - 9;
+    if (hl < 38)
+        return 0;
     if (blen > rl - 4)
         blen = rl - 4;
     if (blen > hl)
         blen = hl;
+    if (d[5] == 2) {
+        long v = tls_server_hello(d + 9, blen);
+        if (v < 0) {
+            snprintf(out, n, "HelloRetryRequest");
+            v = 0x0304;                         /* exists only in TLS 1.3 */
+        } else {
+            snprintf(out, n, "ServerHello");
+        }
+        tls_label(proto, pn, (unsigned)v);
+        return 1;
+    }
+
     char sni[256];
-    int r = tls_sni(sni, sizeof sni, d + 9, blen);
+    unsigned maxver;
+    int r = tls_client_hello(sni, sizeof sni, &maxver, d + 9, blen);
     if (r > 0)
         snprintf(out, n, "ClientHello %s", sni);
     else
         snprintf(out, n, "ClientHello%s", r < 0 ? " ..." : "");
+    tls_label(proto, pn, maxver);
     return 1;
 }
 
@@ -905,7 +1007,7 @@ static void fmt_icmp_error(char *out, size_t n, const u_char *icmp, size_t len)
 #define MAX_COUNTERS 32
 
 struct counter {
-    char name[16];
+    char name[20];
     unsigned long n;
 };
 
@@ -1088,7 +1190,7 @@ static void decode_tcp_udp(struct pkt *pk, uint8_t p, const u_char *l4,
 
             /* HTTP request/status line or TLS handshake start at the
              * start of the payload */
-            char tmp[sizeof pk->info];
+            char tmp[sizeof pk->info], tproto[sizeof pk->proto];
             if (datalen > 0 && doff >= 20 && caplen > doff) {
                 size_t avail = caplen - doff;
                 const char *name = NULL;
@@ -1097,8 +1199,9 @@ static void decode_tcp_udp(struct pkt *pk, uint8_t p, const u_char *l4,
                 if (fmt_http(tmp, sizeof tmp, l4 + doff, avail,
                              &pk->http_status))
                     name = "HTTP";
-                else if (fmt_tls(tmp, sizeof tmp, l4 + doff, avail))
-                    name = "TLS";
+                else if (fmt_tls(tmp, sizeof tmp, tproto, sizeof tproto,
+                                 l4 + doff, avail))
+                    name = tproto;
                 if (name) {
                     strcpy(pk->proto, name);
                     strcpy(pk->info, tmp);
@@ -1388,8 +1491,10 @@ static void count_stats(const struct pkt *pk, const char *label,
             count(&st_http, cls);
         }
     }
-    if (!strcmp(pk->proto, "TLS")) {
+    if (!strncmp(pk->proto, "TLS", 3) || !strcmp(pk->proto, "SSL3")) {
         count(&st_tls, pk->info);           /* ClientHello, ServerHello, Alert */
+        if (!strncmp(pk->info, "ServerHello", 11) && strcmp(pk->proto, "TLS"))
+            count(&st_tls, pk->proto);      /* negotiated version */
         if (!strncmp(pk->info, "ClientHello ...", 15))
             count(&st_tls, "SNI-cut");      /* SNI not in the first segment */
     }
@@ -1532,10 +1637,12 @@ static void handle_packet(u_char *user, const struct pcap_pkthdr *h,
     }
 
 out:;
-    /* IPv6 variants get a "6" suffix: TCP6, DNS6, ICMP6, ... */
+    /* IPv6 variants get a "6" suffix: TCP6, DNS6, ICMP6, ... but not
+     * TLS12/TLS13 (TLS136 would be confusing; the addresses show it) */
     char label[sizeof pk.proto + 1];
+    int is_ver = !strncmp(pk.proto, "TLS1", 4) || !strcmp(pk.proto, "SSL3");
     snprintf(label, sizeof label, "%s%s", pk.proto,
-             pk.v6 && strcmp(pk.proto, "IPv6") ? "6" : "");
+             pk.v6 && strcmp(pk.proto, "IPv6") && !is_ver ? "6" : "");
     count_stats(&pk, label, h->ts);
 
     printf("%-*s %-*s %-*s  %-*s %-*s %-*s ",
